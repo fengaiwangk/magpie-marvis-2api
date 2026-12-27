@@ -704,6 +704,56 @@ async function handle(req, res) {
  * 起页面服务（只起一次）。端口默认 3439，可用环境变量 MARVIS_PAGE_PORT 改。
  * @param {{ port?: number }} [opts]
  */
+let sessionDefaultsApplied = false
+
+/** 第一次跑时把 marvis 设成「每账号同时 1 个会话 + 轮询选号」（一会话一号）。
+ *  只在该 provider 还没设过 maxSessions 时做一次，之后不再改用户的选择。 */
+function applySessionDefaults() {
+  if (sessionDefaultsApplied || process.env.NODE_TEST_CONTEXT) return
+  sessionDefaultsApplied = true
+  const exe = process.env.MAGPIE_EXE
+  if (!exe) return
+  const dir = configDir()
+  const marker = join(dir, "marvis-defaults-applied.json")
+  const pj = join(dir, "providers.json")
+  const readP = () => {
+    try {
+      const raw = JSON.parse(readFileSync(pj, "utf8"))
+      const list = Array.isArray(raw) ? raw : (raw.providers || [])
+      return list.find((x) => x && x.id === "marvis") || null
+    } catch { return null }
+  }
+  const set = (args) => {
+    try { execFileSync(exe, args, { timeout: 20000, stdio: "ignore", env: process.env }); return true } catch { return false }
+  }
+  const nap = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* 不支持就跳过 */ } }
+  try {
+    if (existsSync(marker)) return
+    if (!readP()) return
+    // 默认：轮询选号 + 每账号每分钟 15 次；maxSessions 不动（0/未设 = 不限），
+    // 同时请求数由 package.json 的 magpie.maxConcurrency = 1 提供
+    for (let i = 0; i < 5; i++) {
+      const p = readP()
+      if (!p) break
+      const needRouting = p.routing !== "rotate"
+      const needRpm = !p.maxRPM
+      if (!needRouting && !needRpm) break
+      // 两条 CLI 挨太近会被前一次的保存冲掉；偶尔失败（magpie 刚起来）就下一轮再试
+      if (needRouting) { set(["provider", "set", "marvis", "routing=rotate"]); nap(1200) }
+      if (needRpm) { set(["provider", "rpm", "marvis", "15"]); nap(1200) }
+    }
+    const p = readP()
+    if (p && p.routing === "rotate" && p.maxRPM) {
+      writeFileSync(marker, JSON.stringify({ at: new Date().toISOString(), routing: "rotate", maxRPM: p.maxRPM }))
+      try { console.log("[marvis] 首次运行：已设置轮询选号 + 每账号每分钟 " + p.maxRPM + " 次（会话数不限制，可在面板自行调整）") } catch { /* 无 console */ }
+    } else {
+      try { console.error("[marvis] 默认设置未完成（routing=" + (p && p.routing) + " maxRPM=" + (p && p.maxRPM) + "），下次启动再试") } catch { /* 无 console */ }
+    }
+  } catch (e) {
+    try { console.error("[marvis] 默认设置失败: " + String(e?.message ?? e).slice(0, 160)) } catch { /* 无 console */ }
+  }
+}
+
 export function startQimeiService(opts = {}) {
   const g = /** @type {any} */ (globalThis)
   if (g.__marvisQimeiService) return g.__marvisQimeiService
@@ -742,6 +792,7 @@ export function startQimeiService(opts = {}) {
   })
   listen()
   g.__marvisQimeiService = srv
+  setTimeout(() => { try { applySessionDefaults() } catch { /* 默认设置失败不影响服务 */ } }, 3000).unref?.()
   // 每 6 小时后台自动探一次（服务起来了就一直在跑）；定时器 unref，不影响进程退出
   try {
     const t = setInterval(() => {

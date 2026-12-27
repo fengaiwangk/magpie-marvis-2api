@@ -1,4 +1,11 @@
-# 更新记录
+## 0.5.8 — 2026-12-27
+
+**首次运行套用默认（只做一次，之后不覆盖你的设置）**
+- 选号改成轮询（`routing = rotate`）、每账号每分钟 15 次（`maxRPM = 15`）
+- 同时请求数 1（`package.json` 的 `magpie.maxConcurrency`，新装即默认）
+- **同时会话数不动**（0 / 未设 = 不限）——新对话轮流分到各账号，不会因会话占位被 429
+- 做完写标记文件 `marvis-defaults-applied.json`，以后随你怎么改都不会被改回去
+- 想调：供应商 → marvis → 并发区（Sessions at once / Requests per minute / Concurrency）
 
 ## 0.5.7 — 2026-12-26
 
