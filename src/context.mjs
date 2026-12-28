@@ -195,6 +195,21 @@ export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
 
 export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
+    key: "first_line_sanitize",
+    label: "Clean blocked first lines before sending",
+    labels: {
+      zh: "发送前清洗被上游拉黑的首行（推荐）",
+      "zh-TW": "傳送前清洗被上游封鎖的首行（推薦）",
+    },
+    default: true,
+    placement: "top",
+    confirm: "命中上游黑名单的首行（如 You are a helpful assistant. / Claude Code / Cursor）会在本地被换成通用句，不再先撞一次 403。",
+    confirms: {
+      zh: "命中上游黑名单的首行（如 You are a helpful assistant. / Claude Code / Cursor）会在本地被换成通用句，不再先撞一次 403。",
+    },
+  }),
+
+  Object.freeze({
     key: "first_line_fallback",
     label: "Rewrite the first line when the upstream refuses it (403)",
     labels: {
@@ -204,15 +219,20 @@ export const PLUGIN_OPTIONS = Object.freeze([
     default: true,
     placement: "top",
   }),
+
   Object.freeze({
-    key: "qimei_fresh",
-    label: "New QIMEI36 per request (fallback · not advised)",
+    key: "system_to_user",
+    label: "Auto-downgrade system to a user message when still blocked",
     labels: {
-      zh: "每请求新 QIMEI36（备用·不建议开启）",
-      "zh-TW": "每請求新 QIMEI36（備用·不建議開啟）",
+      zh: "仍被拒时自动降级 system 为 user",
+      "zh-TW": "仍被拒時自動降級 system 為 user",
     },
-    default: false,
+    default: true,
     placement: "top",
+    confirm: "首行清洗和兜底都被拒时，自动把整段 system 改成最前面一条 user 消息再试一次。指令权重会低于 system，严格 JSON/工具约束可能变松。",
+    confirms: {
+      zh: "首行换了还被拒时，会把整段 system 改成最前面一条 user 消息重试一次。指令权重会低于 system，严格 JSON/工具约束可能变松。",
+    },
   }),
   Object.freeze({
     key: "first_line_always",
@@ -224,6 +244,17 @@ export const PLUGIN_OPTIONS = Object.freeze([
     confirms: {
       zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
     },
+  }),
+
+  Object.freeze({
+    key: "qimei_fresh",
+    label: "New QIMEI36 per request (fallback · not advised)",
+    labels: {
+      zh: "每请求新 QIMEI36（备用·不建议开启）",
+      "zh-TW": "每請求新 QIMEI36（備用·不建議開啟）",
+    },
+    default: false,
+    placement: "top",
   }),
 ])
 

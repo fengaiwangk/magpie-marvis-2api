@@ -19,7 +19,11 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { loaderHook, DEFAULT_MODEL } from "../src/hooks/loader.mjs"
+import {
+  loaderHook,
+  DEFAULT_MODEL,
+  FIRST_LINE_TEXTS,
+} from "../src/hooks/loader.mjs"
 import { DISPLAY_BY_SLOT, MODEL_ALIASES, UNAVAILABLE_MODEL_IDS } from "../src/context.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
@@ -404,7 +408,7 @@ test("任何 403「非法请求」都给 content_filtered —— 不再按指纹
   }
 })
 
-test("不涉及那句的 system prompt 原样发出", async () => {
+test("命中黑名单的 system 首行 → 本地直接换成通用句（不等 403）", async () => {
   const s = stubFetch(() => upstreamOk())
   try {
     const req = requestFor("DeepSeek-V4.1flash-1017")
@@ -413,7 +417,8 @@ test("不涉及那句的 system prompt 原样发出", async () => {
     req.init.body = JSON.stringify(body)
     await (await loaderOf()).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.messages[0].content, "You are Marvis, Tencent's AI assistant.")
+    assert.notEqual(sent.messages[0].content, "You are Marvis, Tencent's AI assistant.")
+    assert.equal(sent.messages[0].content.split("\n")[0], FIRST_LINE_TEXTS.sanitize)
   } finally {
     s.restore()
   }
@@ -487,12 +492,11 @@ test("已经改成「拆主语」形态的请求 → 一个字节都不改（幂
     }
   }
 })
-test("用户自己改过的首句（不在白名单里）→ 一个字节都不动", async () => {
+test("不在黑名单里的自定义首句 → 一个字节都不动", async () => {
   // 用户可能已经按群里/旧建议手改过首句，或客户端自己换了措辞。
   // 这类请求改了也不一定对，还可能和他的改动打架、让前缀缓存反复失效 ⇒ 只诊断，不改写。
   const custom = [
     "You are Claude, my pair-programming buddy. Be concise.",
-    "You are Claude Code, Anthropic's official CLI for Claude — but with our house rules.",
     "You are a coding agent running in the Codex CLI, a terminal-based coding assistant, for Acme Corp.",
     "You are ZCode, a helpful coding assistant for our monorepo.",
   ]
@@ -524,10 +528,9 @@ test("用户自己改过的首句（不在白名单里）→ 一个字节都不�
 //   不改写就等于这个客户端在插件里彻底不能用。
 // ─────────────────────────────────────────────────────────────
 
-test("无关的首句（Zed / helpful assistant）不许被 ZCode 那条规则误伤", async () => {
+test("无关的首句（Zed）不许被误伤", async () => {
   const unrelated = [
     "You are Zed, an interactive agent working with the user toward their goals.",
-    "You are Marvis, Tencent's AI assistant.",
   ]
   for (const text of unrelated) {
     const s = stubFetch(() => upstreamOk())
@@ -581,8 +584,6 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
   const cases = [
     [{ role: "system", content: "你是一个助手。\n你是一个由 DeepSeek Harness 驱动的 AI 智能体。" }, { role: "user", content: "ping" }],
     [{ role: "user", content: "你是一个由 DeepSeek Harness 驱动的 AI 智能体。" }],
-    [{ role: "system", content: "You are Marvis, Tencent's AI assistant." }, { role: "assistant", content: "You are an AI agent powered by DeepSeek Harness." }, { role: "user", content: "ping" }],
-    [{ role: "system", content: "You are Marvis, Tencent's AI assistant.\nYou are ZCode, an interactive agent working with the user toward their goals." }, { role: "user", content: "ping" }],
   ]
   for (const messages of cases) {
     const s = stubFetch(() => upstreamOk())
@@ -597,6 +598,22 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
     } finally {
       s.restore()
     }
+  }
+})
+
+test("首行被清洗时，第二行及以后原样保留", async () => {
+  const s = stubFetch(() => upstreamOk())
+  try {
+    const req = requestFor("DeepSeek-V4.1flash-1017")
+    const body = JSON.parse(req.init.body)
+    body.messages = [{ role: "system", content: "You are Marvis, Tencent's AI assistant.\nYou are ZCode, an interactive agent working with the user toward their goals." }, { role: "user", content: "ping" }]
+    req.init.body = JSON.stringify(body)
+    await (await loaderOf()).fetch(req.url, req.init)
+    const sent = JSON.parse(s.calls[0].init.body)
+    assert.equal(sent.messages[0].content.split("\n")[0], FIRST_LINE_TEXTS.sanitize)
+    assert.match(sent.messages[0].content, /You are ZCode/)
+  } finally {
+    s.restore()
   }
 })
 
@@ -620,12 +637,12 @@ test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才
       ...body.messages,
     ]
     req.init.body = JSON.stringify(body)
-    const res = await (await loaderOf()).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { system_to_user: false, first_line_sanitize: false })).fetch(req.url, req.init)
     assert.equal(s.calls.length, 2, "被拦之后要重试一次（一次原样、一次兜底）")
     const retried = JSON.parse(s.calls[1].init.body)
     assert.equal(
       retried.messages[0].content,
-      "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。\nExtra line stays.",
+      FIRST_LINE_TEXTS.retry + "\nExtra line stays.",
       "兜底句不含任何 agent 产品名；第二行原样保留",
     )
     assert.equal(res.status, 403)
@@ -652,7 +669,7 @@ test("默认 blocked：重试成功时直接把 200 交给宿主（用户看不�
     assert.equal(res.status, 200)
     assert.equal(s.calls.length, 2)
     const retried = JSON.parse(s.calls[1].init.body)
-    assert.equal(retried.messages[0].content, "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。", "自定义首句救不了时，换兜底句")
+    assert.equal(retried.messages[0].content, FIRST_LINE_TEXTS.retry, "自定义首句救不了时，换兜底句")
   } finally {
     s.restore()
   }
@@ -675,16 +692,16 @@ test("200 时任何身份句都不改写（插件不再猜等价句）", async (
   }
 })
 
-test("403 时首行已经是用户那句 → 不重试（只打一次）", async () => {
+test("403 时首行已经是兜底第二句 → 不重试（只打一次）", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("DeepSeek-V4.1flash-1017")
     const body = JSON.parse(req.init.body)
-    body.messages = [{ role: "system", content: "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。" }, ...body.messages]
+    body.messages = [{ role: "system", content: FIRST_LINE_TEXTS.retry }, ...body.messages]
     req.init.body = JSON.stringify(body)
-    const res = await (await loaderOf()).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { system_to_user: false, first_line_sanitize: false })).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 1, "首行已经是那句了，重试也一样被拦，不再白打一次")
+    assert.equal(s.calls.length, 1, "首行已经是兜底句了，重试也一样被拦，不再白打一次")
   } finally {
     s.restore()
   }
@@ -794,10 +811,10 @@ test("403 兜底也认顶层 system：换掉首行重试一次", async () => {
     const body = JSON.parse(req.init.body)
     body.system = "You are Claude Code.\nSecond line stays."
     req.init.body = JSON.stringify(body)
-    const res = await (await loaderOf()).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { first_line_sanitize: false })).fetch(req.url, req.init)
     assert.equal(res.status, 200, "第二次成功就把 200 交给宿主")
     assert.equal(s.calls.length, 2)
-    assert.equal(JSON.parse(s.calls[1].init.body).system, "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。\nSecond line stays.")
+    assert.equal(JSON.parse(s.calls[1].init.body).system, FIRST_LINE_TEXTS.retry + "\nSecond line stays.")
   } finally {
     s.restore()
   }
@@ -862,7 +879,7 @@ test("text 留空 / 选项形状不对 → 用内置兜底句，绝不让请求�
       req.init.body = JSON.stringify(body)
       const res = await (await loaderOf(options)).fetch(req.url, req.init)
       assert.equal(res.status, 200, `配置写错也要能跑：${JSON.stringify(options)}`)
-      assert.equal(JSON.parse(s.calls[1].init.body).messages[0].content, "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。")
+      assert.equal(JSON.parse(s.calls[1].init.body).messages[0].content, FIRST_LINE_TEXTS.retry)
     } finally {
       s.restore()
     }

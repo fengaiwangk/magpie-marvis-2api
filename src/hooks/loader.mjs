@@ -114,8 +114,34 @@ function qimeiFreshOption(input) {
   }
 }
 
+/** 上游的「精确串」黑名单（2026-12-28 实测，命中任意一条即 403 4100406） */
+const BLOCKED_FIRST_LINE = [
+  /^You are a helpful assistant\b/i,
+  /^You are an AI assistant\b/i,
+  /^You are Claude Code\b/i,
+  /^You are Claude,\s*an AI assistant/i,
+  /^You are Codex\b/i,
+  /^You are an AI coding assistant\b/i,
+  /^You are Cursor\b/i,
+  /^You are Marvis,\s*Tencent's AI assistant/i,
+  /^你是功能强大的 AI 助手，名字叫 Marvis（马维斯）/,
+  /^你是功能强大的AI助手，名字叫Marvis（马维斯）/,
+]
+
+/** 首行是否命中黑名单（只判第一行，跟上游的匹配口径保持一致） */
+function firstLineBlocked(line) {
+  const t = String(line || "").trim()
+  if (!t) return false
+  return BLOCKED_FIRST_LINE.some((re) => re.test(t))
+}
+
 /** 内置兜底首行：官方客户端 system 首段（`# 角色定位` 下那一句起）；不含任何 agent 产品名 **/
-const FALLBACK_FIRST_LINE = "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。"
+const FALLBACK_FIRST_LINE = "你是一个AI助手，负责理解用户的需求，给出准确、简洁、可执行的回答。"
+/** 403 兜底专用（与清洗句不同，避免同一句一起被拉黑时全崩） */
+const FALLBACK_FIRST_LINE_2 = "你是一位乐于助人的AI助手，请遵循用户的要求，简明、准确、有条理地作答。"
+
+/** 供测试断言用：第一句（清洗）/ 第二句（403 兜底） */
+export const FIRST_LINE_TEXTS = Object.freeze({ sanitize: FALLBACK_FIRST_LINE, retry: FALLBACK_FIRST_LINE_2 })
 
 
 /**
@@ -161,8 +187,12 @@ function firstLineOption(input, options) {
   }
   const always = switched("first_line_always", false)
   const blocked = switched("first_line_fallback", true)
+  const sanitize = switched("first_line_sanitize", true)
+  const systemToUser = switched("system_to_user", true)
   const mode = always ? "always" : blocked ? "blocked" : "off"
-  return { mode, text }
+  // 403 重试用「另一句」：用户自定义了就用用户那句（保持可控），否则用内置第二句
+  const retryText = text === FALLBACK_FIRST_LINE ? FALLBACK_FIRST_LINE_2 : text
+  return { mode, text, retryText, sanitize, systemToUser }
 }
 
 /**
@@ -267,6 +297,66 @@ function withFirstLineInBody(json, text) {
   }
 
   return changed ? out : json
+}
+
+/**
+ * 主动清洗：system/developer/instructions 的**第一行**命中上游黑名单时，替换成 text。
+ * 命中不了就原样返回（调用方靠引用判断有没有改）。
+ */
+function sanitizeBlockedFirstLine(json, text) {
+  if (!json || typeof json !== "object") return json
+  const probe = (s) => (typeof s === "string" ? firstLineOf(s) : "")
+  const hit = (s) => firstLineBlocked(probe(s))
+  let needs = false
+  if (Array.isArray(json.messages)) {
+    for (const m of json.messages) {
+      if (m && typeof m === "object" && (m.role === "system" || m.role === "developer") && hit(m.content)) { needs = true; break }
+    }
+  }
+  if (!needs && hit(json.instructions)) needs = true
+  if (!needs && hit(json.system)) needs = true
+  if (!needs && Array.isArray(json.system)) {
+    for (const b of json.system) if (b && b.type === "text" && hit(b.text)) { needs = true; break }
+  }
+  if (!needs) return json
+  return withFirstLineInBody(json, text)
+}
+
+/**
+ * 第三级兜底：把 system / developer / instructions / anthropic system 摘出来，
+ * 变成**最前面一条独立的 user 消息**，再删掉原来的 system 类内容。
+ * 上游连「任何 system 都不要」时用这条；代价是指令权重低于 system。
+ */
+function systemToUserBody(json) {
+  if (!json || typeof json !== "object") return json
+  const textOf = (c) => {
+    if (typeof c === "string") return c
+    if (Array.isArray(c)) return c.map((b) => (b && typeof b.text === "string" ? b.text : typeof b === "string" ? b : "")).join("\n")
+    if (c && typeof c.text === "string") return c.text
+    return ""
+  }
+  const parts = []
+  const rest = []
+  if (Array.isArray(json.messages)) {
+    for (const m of json.messages) {
+      const role = m && typeof m === "object" ? m.role : undefined
+      if (role === "system" || role === "developer") {
+        const t = textOf(m.content).trim()
+        if (t) parts.push(t)
+        continue
+      }
+      rest.push(m)
+    }
+  }
+  const top = [textOf(json.instructions).trim(), textOf(json.system).trim()].filter(Boolean)
+  parts.push(...top)
+  if (!parts.length && rest.length === (json.messages || []).length) return json
+
+  const out = { ...json }
+  if (Array.isArray(json.messages)) out.messages = [{ role: "user", content: parts.join("\n\n") }, ...rest]
+  delete out.instructions
+  delete out.system
+  return out
 }
 
 /**
@@ -588,11 +678,15 @@ export function loaderHook(input, options = {}) {
          * 403 兜底：把首行换成兜底句，**重试一次**。
          * 成功返回规范化后的响应；失败返回 null（落回统一诊断，不把第二次的错误文本当结果）。
          */
-        const retryWithFallbackFirstLine = async (json) => {
-          const next = withFirstLineInBody(json, firstLine.text)
+        const retryWithFallbackFirstLine = async (json, text2) => {
+          const next = withFirstLineInBody(json, text2 || firstLine.text)
           if (next === json) return null // 三处都找不到 system 文本，无从下手
           try {
             const retry = await callUpstream(JSON.stringify(next))
+            if (process.env.MARVIS_DEBUG_RETRY === "1" && !retry.ok) {
+              const bt = await retry.clone().text().catch(() => "")
+              try { console.error("[marvis][retry] status=" + retry.status + " model=" + JSON.parse(JSON.stringify(json)).model + " body=" + bt.slice(0, 120)) } catch {}
+            }
             return retry.ok ? normalizeStreaming(retry) : null
           } catch {
             return null
@@ -679,6 +773,7 @@ export function loaderHook(input, options = {}) {
           if (json && typeof json === "object") {
             requestJson = json
             let changed = false
+            let firstLineCleaned = false
             const canonical = canonicalModelId(json.model)
             if (canonical === IMAGE_SLOT) {
               // 图像生成模型不能当对话模型用：本地 404（模型级错误，不打死账号）。
@@ -714,13 +809,31 @@ export function loaderHook(input, options = {}) {
                 }
                 throw err
               }
-              // mode=always：用户明确要求「每个请求都换成我填的那句」
+              // ① 主动清洗：首行命中上游黑名单就换掉（不等 403），默认开
+              if (firstLine.sanitize !== false && firstLine.mode !== "always") {
+                const cleaned = sanitizeBlockedFirstLine(json, firstLine.text)
+                if (cleaned !== json) {
+                  json = cleaned
+                  changed = true
+                  firstLineCleaned = true
+                  // 已经换成兜底句了 —— 403 分支别再多打一次「首行重试」
+                  systemFirstLine = firstLine.text
+                }
+              }
+              // ② mode=always：用户明确要求「每个请求都换成我填的那句」
               if (firstLine.mode === "always") {
                 const forced = withFirstLineInBody(json, firstLine.text)
                 if (forced !== json) {
                   json = forced
                   changed = true
                 }
+              }
+            }
+            if (firstLineCleaned) {
+              const sig = hashText(body)
+              if (!loggedSigs.has(sig)) {
+                loggedSigs.add(sig)
+                console.log("[marvis] 首行命中上游黑名单，已本地替换为通用句（未发 403 请求）")
               }
             }
             if (changed) body = JSON.stringify(json)
@@ -843,14 +956,28 @@ export function loaderHook(input, options = {}) {
           // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
           const rewritable = requestJson ? hasRewritableSystem(requestJson) : false
           let fallback = rewritable ? "retried" : "not_applicable"
-          if (firstLine.mode === "blocked" && requestJson && rewritable && systemFirstLine !== firstLine.text) {
-            const retried = await retryWithFallbackFirstLine(requestJson)
+          if (firstLine.mode === "blocked" && requestJson && rewritable && systemFirstLine !== firstLine.text && systemFirstLine !== firstLine.retryText) {
+            const retried = await retryWithFallbackFirstLine(requestJson, firstLine.retryText)
             if (retried) {
               // 重试成功也要留痕：否则「撞了 403 又重试成功」的请求在日志里完全看不见（issue #34）
               try { console.error("[marvis] 403 重试成功 fallback=retried") } catch { /* 没有 console 就算了 */ }
               return finalizeResponse(retried)
             }
             fallback = "retried_still_blocked"
+          }
+          // 第三级：不管前面是“清洗后直接 403”还是“兜底重试仍 403”，都把 system 降级成独立 user 再试一次
+          if (firstLine.systemToUser !== false && requestJson) {
+            const converted = systemToUserBody(requestJson)
+            if (converted !== requestJson) {
+              try {
+                const r2 = await callUpstream(JSON.stringify(converted))
+                if (r2.ok) {
+                  try { console.error("[marvis] 403 降级 system→user 重试成功 fallback=retried_system_to_user") } catch {}
+                  return finalizeResponse(normalizeStreaming(r2))
+                }
+                fallback = "retried_system_to_user_still_blocked"
+              } catch { fallback = "system_to_user_failed" }
+            }
           }
           // 记下签名：60 秒内同样的字节再来就直接本地短路（issue #32）
           if (blockSigEnabled()) blockedSignatures.set(blockSig, Date.now())
