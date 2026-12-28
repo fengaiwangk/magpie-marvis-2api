@@ -1,86 +1,59 @@
 ## 0.5.9 — 2026-12-28
 
-### 新增：发送前清洗被拉黑的首行（默认开，`first_line_sanitize`）
+### 1. 首行「三级兜底」：不再靠撞 403
 
-上游 12-28 起对一批「客户端身份开场白」做精确串拦截（403 4100406），实测命中：
+上游 12-28 起对一批**客户端身份开场白**做精确串拦截（`403 4100406 非法请求`）。
+实测命中的句子（同一时刻可复现）：`You are a helpful assistant.`、`You are an AI assistant.`、
+`You are Claude Code, Anthropic's official CLI for Claude.`、`You are Claude, an AI assistant created by Anthropic.`、
+`You are Codex, …`、`You are an AI coding assistant, powered by GPT-5.`（Cursor）、
+`You are Marvis, Tencent's AI assistant.`、官方中文身份句（含空格那版）。
 
-- `You are a helpful assistant.`（DSH 等常见）
-- `You are an AI assistant.`
-- `You are Claude Code, Anthropic's official CLI for Claude.`
-- `You are Claude, an AI assistant created by Anthropic.`
-- `You are Codex, …` / `You are an AI coding assistant, powered by GPT-5.`（Cursor）
-- `You are Marvis, Tencent's AI assistant.`
-- 官方中文身份句（含空格那版）
+**不是「任何非空 system 都被拒」**：`hi`、`你`、`你是一个通用 AI 助手。`、`You are an assistant.` 都能 200。
+所以插件按「先改、再救、最后降级」三级处理：
 
-现在插件在**发出去之前**就把这类首行换成通用句（`你是功能强大的AI助手，名为Marvis。…`），
-不再先撞 403、再靠兜底重试；日志会打「首行命中上游黑名单，已本地替换为通用句」。
+```
+① 发送前清洗   首行命中黑名单 → 本地直接换成清洗句（不撞 403）
+      └ 200 结束
+         └ 403 → ② 换兜底句重试一次（已经是兜底句就不重复）
+              └ 200 结束（日志 fallback=retried）
+                 └ 403 → ③ 把整段 system 降级为最前面一条独立 user 消息，再试一次
+                      ├ 200（日志 fallback=retried_system_to_user）
+                      └ 403 → 返回 403（日志 retried_system_to_user_still_blocked）
+```
 
-- 只改 system/developer/instructions 的**第一行**，第二行起原样保留
-- 不在名单里的自定义首句一个字不动（避免无谓改动、保住前缀缓存）
-- 想恢复“原样发送”：插件选项里关掉「发送前清洗被上游拉黑的首行」
-- 403 兜底重试、`first_line_always` 均保留
+- 只改 system/developer/instructions（含 Anthropic `system` 字符串与 text 块）的**第一行**，第二行起原样保留
+- 不在名单里的自定义首句一个字不动（省改动、保前缀缓存）
+- **两句分离**：清洗句 `你是一个AI助手，负责理解用户的需求，给出准确、简洁、可执行的回答。`
+  兜底句 `你是一位乐于助人的AI助手，请遵循用户的要求，简明、准确、有条理地作答。`
+  —— 避免同一句被上游拉黑时两条路一起失效（12-28 的真实事故）
+- 用户填了「提示词首行替换」时：清洗用用户那句，403 兜底也优先用用户那句
 
-实测：Claude Code / DSH / Codex CLI / Cursor 四种首行，经网关直接 200（日志无 403）。
+### 2. 开关（供应商卡片 → marvis，从上到下）
 
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| 发送前清洗被上游拉黑的首行 → `first_line_sanitize` | 开 | ① |
+| 被上游拒绝时改写首行 → `first_line_fallback` | 开 | ② |
+| 仍被拒时自动降级 system 为 user → `system_to_user` | 开 | ③ |
+| 每个请求都改写首行 → `first_line_always` | 关 | 强制全改 |
+| 每请求新 QIMEI36（备用） → `qimei_fresh` | 关 | 不建议开 |
 
-### 修 issue #37：上游 12-28 起把「精确串」拉黑（403 4100406）
+### 3. 修 issue #37 里暴露的旧行为
 
-实测（同一停用账号、同一 slot、交错发送）：
+- 清洗后 403 分支还会多打一次「首行重试」（`systemFirstLine` 未同步）→ 现在清洗即跳过 ②，直达 ③，少一次请求
+- 降级函数原先只认字符串 content，遇到 Anthropic 内容块数组会失效 → 现在支持 `string` / `[{type:"text"}]` / `{text}`
+- 兜底句不再用「官方那句」：实测它会随时段抖动（同一句 21:00 被拒、22:20 通过），不适宜当兜底
 
-| system 内容 | 结果 |
+### 4. 真上游验证（不是 stub）
+
+| 场景 | 结果 |
 |---|---|
-| 空 / `hi` / 中文身份句 / 长规则句 | 200 |
-| **`你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。…`（含空格的官方原句）** | **403 4100406** |
-| 同一句**去掉空格** | 200 |
-| 同一句**改写措辞** | 200 |
-| `You are a helpful assistant.` | 403 4100406 |
-| `You are Marvis, Tencent's AI assistant.` | 403 4100406 |
-| `system: ""` / `developer: hi` | 200 |
+| 关清洗、只开兜底（`system: "You are a helpful assistant."`） | 200（`fallback=retried`） |
+| 兜底句也设成被拒的句子，强制进第三级 | 200（`fallback=retried_system_to_user`） |
+| 三级全关 | 403（对照） |
+| Claude Code / DSH / Codex CLI / Cursor 四种真实首行，经网关 | 4/4 200，无 403 |
 
-结论：**不是「任何非空 system 都被拒」**（#37 的判断不成立），而是上游把几条已知的“代理特征句/冒充句”加入精确匹配黑名单。
-
-
-
-### 两句分开（2026-12-28 晚）
-
-- **清洗句（发送前）**：`你是一个AI助手，负责理解用户的需求，给出准确、简洁、可执行的回答。`
-  —— 中性、短、不含身份词；绝大多数请求走这条
-- **兜底句（403 重试）**：`你是功能强大的AI助手，名为Marvis。你的核心职责是…信息检索等任务。`
-  —— 语义最接近官方；只在第一句仍被拒时用
-- 理由：今天（12-28）出事正是「同一句被上游拉黑，清洗和兜底一起失效」；两句不同，单句被封不会全崩
-- 用户填了「提示词首行替换」：清洗用他填的，403 兜底也先用他那句（可控优先）
-
-
-### 三级链路真上游实测（2026-12-28 22:3x）
-
-用启用账号直连上游（不是 stub）：
-
-| 配置 | 结果 |
-|---|---|
-| 关清洗、只开兜底（`system: "You are a helpful assistant."`） | **200**，日志 `403 重试成功 fallback=retried` |
-| 兜底句也设成被拒的句子（强制走到第三级） | **200**，日志 `403 降级 system→user 重试成功 fallback=retried_system_to_user` |
-| 三级全关 | **403**（对照） |
-
-顺带发现：上游的拦截名单是**灰度/抖动**的——同一句「官方句」在不同时刻可能 200 也可能 403。
-所以兜底句用中性的「你是一位乐于助人的AI助手，请遵循用户的要求，简明、准确、有条理地作答。」
-（与清洗句不同，避免两句同时被封）；官方那句不再作为兜底。
-
-### 新增：第三级兜底 `system_to_user`（默认关）
-
-首行清洗 + 兜底重试都失败时，把整段 system / developer / instructions / Anthropic system 摘出来，
-变成**最前面一条独立的 user 消息**，删掉原 system，再重试一次（日志 `fallback=retried_system_to_user`）。
-用于“连任何 system 都不要”的极端灰度；代价是指令权重低于 system，严格 JSON/工具约束会松一些。
-
-开关顺序（供应商卡片从上到下）：
-1. 发送前清洗被上游拉黑的首行（默认开）
-2. 被上游拒绝时改写首行（默认开）
-3. 仍被拒时降级 system 为 user 消息（默认关）
-4. 每个请求都改写首行（默认关）
-5. 每请求新 QIMEI36（默认关）
-
-### 改法
-- 内置兜底首行（`FALLBACK_FIRST_LINE`）换成**语义相同但措辞不同、且不带空格**的版本，首行兜底恢复可用
-- 用户自定义首行若命中黑名单仍会 403，日志里是 `fallback=retried_still_blocked`（可按上表规律改写自己的首行）
+`node --test` 216 passed / 0 failed；`node scripts/check.mjs` 42 passed。
 
 ## 0.5.8 — 2026-12-27
 
