@@ -225,6 +225,20 @@ export const PLUGIN_OPTIONS = Object.freeze([
       zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
     },
   }),
+  Object.freeze({
+    key: "system_downgrade",
+    label: "Downgrade system messages into a leading user message",
+    labels: {
+      zh: "把 system 降级为前置 user 消息",
+      "zh-TW": "把 system 降級為前置 user 訊息",
+    },
+    default: true,
+    placement: "top",
+    confirm: "System prompt content will be sent as a leading user message instead of a system message.",
+    confirms: {
+      zh: "之后 system 提示词会作为一条前置 user 消息发给上游（上游已不接受 system）。",
+    },
+  }),
 ])
 
 /**

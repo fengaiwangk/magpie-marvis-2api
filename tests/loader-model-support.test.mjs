@@ -591,7 +591,7 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
       const body = JSON.parse(req.init.body)
       body.messages = messages
       req.init.body = JSON.stringify(body)
-      await (await loaderOf()).fetch(req.url, req.init)
+      await (await loaderOf(undefined, { system_downgrade: false })).fetch(req.url, req.init)
       const sent = JSON.parse(s.calls[0].init.body)
       assert.deepEqual(sent.messages, messages, "上游本来就放行的位置，不许改（改了是多余改动）")
     } finally {
@@ -713,7 +713,7 @@ test("first_line_always 开着：每个请求的首行都被换成配置的那�
     ]
     req.init.body = JSON.stringify(body)
     const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ firstLine: { text: custom } }, { first_line_always: true })).fetch(req.url, req.init)
+    await (await loaderOf({ firstLine: { text: custom } }, { first_line_always: true, system_downgrade: false })).fetch(req.url, req.init)
     assert.equal(s.calls.length, 1, "always 模式直接改，不需要先撞一次 403")
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.messages[0].content, `${custom}\nSecond line stays.`)
@@ -732,7 +732,7 @@ test("first_line_always 也覆盖 Anthropic 的顶层 system（字符串）", as
     body.system = "You are Claude Code, Anthropic's official CLI for Claude." + NL + "Second line stays."
     req.init.body = JSON.stringify(body)
     const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true, system_downgrade: false })).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.system, custom + NL + "Second line stays.", "顶层 system 的首行要换掉，第二行原样")
   } finally {
@@ -752,7 +752,7 @@ test("顶层 system 是数据块时，只换第一个 text 块，其余块原样
     ]
     req.init.body = JSON.stringify(body)
     const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true, system_downgrade: false })).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.system[0].text, custom + NL + "Second line stays.")
     assert.deepEqual(sent.system[0].cache_control, { type: "ephemeral" }, "块上的其它字段不许丢")
@@ -773,7 +773,7 @@ test("first_line_always 也覆盖 /v1/responses 的顶层 instructions", async (
     body.input = "ping"
     req.init.body = JSON.stringify(body)
     const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true, system_downgrade: false })).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.instructions, custom + NL + "Second line stays.")
   } finally {
@@ -813,7 +813,7 @@ test("选项的键名是中文「提示词首行替换」时照读（设置页�
     body.messages = [{ role: "system", content: sys }, ...body.messages]
     req.init.body = JSON.stringify(body)
     const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+    await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true, system_downgrade: false })).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.messages[0].content, custom + NL + "Second line stays.")
   } finally {
@@ -831,7 +831,7 @@ test("选项是新形状 { text } 时照读（设置页那个 JSON 框只留一�
     body.messages = [{ role: "system", content: sys }, ...body.messages]
     req.init.body = JSON.stringify(body)
     const custom = "You are an assistant that answers in Chinese."
-    await (await loaderOf({ text: custom }, { first_line_always: true })).fetch(req.url, req.init)
+    await (await loaderOf({ text: custom }, { first_line_always: true, system_downgrade: false })).fetch(req.url, req.init)
     const sent = JSON.parse(s.calls[0].init.body)
     assert.equal(sent.messages[0].content, custom + NL + "Second line stays.")
   } finally {

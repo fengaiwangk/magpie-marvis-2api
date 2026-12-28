@@ -277,6 +277,76 @@ function withFirstLineInBody(json, text) {
  * @param {object} json
  * @returns {string}
  */
+/**
+ * 2026-12-28：上游当日起一律拒绝「存在非空 system/developer 消息」的请求
+ * （403 4100406，与内容、语言、长度、位置无关，首行改写已兜不住 —— issue #37）。
+ *
+ * 做法（issue #37 的绕法 B）：把 system / developer / responses 的 instructions /
+ * anthropic 顶层 system 抽出来，合成**一条独立的 user 消息**插到 messages 最前，
+ * 再把原字段删掉。独立成条实测指令遵循正常；拼进第一条 user 会被模型当正文。
+ *
+ * 开关 system_downgrade（默认开）。关掉即退回 0.5.8 原生行为（照发 system，上游 403）。
+ */
+function systemDowngradeEnabled(input) {
+  try {
+    const v = input?.magpie?.option?.(PROVIDER, "system_downgrade")
+    return typeof v === "boolean" ? v : true
+  } catch {
+    return true
+  }
+}
+
+function downgradeSystemToUser(json) {
+  if (!json || typeof json !== "object") return json
+  const texts = []
+  let out = json
+
+  if (Array.isArray(out.messages)) {
+    const kept = []
+    for (const m of out.messages) {
+      if (m && typeof m === "object" && (m.role === "system" || m.role === "developer")) {
+        let t = ""
+        if (typeof m.content === "string") t = m.content
+        else if (Array.isArray(m.content)) {
+          t = m.content
+            .map((b) => (b && typeof b.text === "string" ? b.text : ""))
+            .filter(Boolean)
+            .join("\n")
+        }
+        if (t.trim()) {
+          texts.push(t)
+          continue
+        }
+      }
+      kept.push(m)
+    }
+    if (texts.length) out = { ...out, messages: kept }
+  }
+
+  if (typeof out.instructions === "string" && out.instructions.trim()) {
+    texts.push(out.instructions)
+    const { instructions, ...rest } = out
+    out = rest
+  }
+
+  if (typeof out.system === "string" && out.system.trim()) {
+    texts.push(out.system)
+    const { system, ...rest } = out
+    out = rest
+  } else if (Array.isArray(out.system)) {
+    for (const b of out.system) {
+      if (b && b.type === "text" && typeof b.text === "string" && b.text.trim()) texts.push(b.text)
+    }
+    const { system, ...rest } = out
+    out = rest
+  }
+
+  if (!texts.length) return json
+  const lead = { role: "user", content: texts.join("\n\n") }
+  const rest = Array.isArray(out.messages) ? out.messages : []
+  return { ...out, messages: [lead, ...rest] }
+}
+
 function firstLineInBody(json) {
   if (!json || typeof json !== "object") return ""
   const messages = Array.isArray(json.messages) ? json.messages : []
@@ -714,8 +784,15 @@ export function loaderHook(input, options = {}) {
                 }
                 throw err
               }
-              // mode=always：用户明确要求「每个请求都换成我填的那句」
-              if (firstLine.mode === "always") {
+              // 2026-12-28：上游起拒绝任何非空 system（403 4100406，issue #37）。
+              // 首行改写已无效 —— 把 system 降级成一条独立的前置 user 消息。
+              if (systemDowngradeEnabled(input)) {
+                const downgraded = downgradeSystemToUser(json)
+                if (downgraded !== json) {
+                  json = downgraded
+                  changed = true
+                }
+              } else if (firstLine.mode === "always") {
                 const forced = withFirstLineInBody(json, firstLine.text)
                 if (forced !== json) {
                   json = forced
