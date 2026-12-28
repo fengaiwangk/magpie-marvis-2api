@@ -213,10 +213,10 @@ function withFirstLine(messages, text) {
     if (!message || typeof message !== "object") return message
     // system 与 developer 都算「身份/指令」消息（codex 这类客户端用 developer，issue #32）
     const role = message.role
-    if ((role !== "system" && role !== "developer") || typeof message.content !== "string") return message
+    if (role !== "system" && role !== "developer") return message
+    if (!textOfContent(message.content).trim()) return message
     touched = true
-    const line = firstLineOf(message.content)
-    return { ...message, content: text + message.content.slice(line.length) }
+    return { ...message, content: replaceFirstLineInContent(message.content, text) }
   })
   return touched ? out : messages
 }
@@ -305,7 +305,7 @@ function withFirstLineInBody(json, text) {
  */
 function sanitizeBlockedFirstLine(json, text) {
   if (!json || typeof json !== "object") return json
-  const probe = (s) => (typeof s === "string" ? firstLineOf(s) : "")
+  const probe = (s) => firstLineOf(textOfContent(s))
   const hit = (s) => firstLineBlocked(probe(s))
   let needs = false
   if (Array.isArray(json.messages)) {
@@ -466,6 +466,36 @@ async function handleImageRequest(creds, init, url) {
 function firstLineOf(text) {
   const cut = text.indexOf("\n")
   return cut < 0 ? text : text.slice(0, cut)
+}
+
+/** content 可能是 string / [{type:"text",text}] / {text} —— 统一取成字符串 */
+function textOfContent(c) {
+  if (typeof c === "string") return c
+  if (Array.isArray(c)) return c.map((b) => (b && typeof b.text === "string" ? b.text : typeof b === "string" ? b : "")).filter(Boolean).join("\n")
+  if (c && typeof c.text === "string") return c.text
+  return ""
+}
+
+/** 只替换 content 里第一段文本的第一行，其余结构原样保留 */
+function replaceFirstLineInContent(c, text) {
+  if (typeof c === "string") {
+    const line = firstLineOf(c)
+    return text + c.slice(line.length)
+  }
+  if (Array.isArray(c)) {
+    let done = false
+    return c.map((b) => {
+      if (done || !b || typeof b !== "object" || typeof b.text !== "string") return b
+      done = true
+      const line = firstLineOf(b.text)
+      return { ...b, text: text + b.text.slice(line.length) }
+    })
+  }
+  if (c && typeof c.text === "string") {
+    const line = firstLineOf(c.text)
+    return { ...c, text: text + c.text.slice(line.length) }
+  }
+  return c
 }
 
 /**

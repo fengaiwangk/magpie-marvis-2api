@@ -42,6 +42,8 @@
 
 - 清洗后 403 分支还会多打一次「首行重试」（`systemFirstLine` 未同步）→ 现在清洗即跳过 ②，直达 ③，少一次请求
 - 降级函数原先只认字符串 content，遇到 Anthropic 内容块数组会失效 → 现在支持 `string` / `[{type:"text"}]` / `{text}`
+- 新增 `tests/multi-shape.test.mjs`（6 条）：messages 字符串 / messages 内容块数组 / Anthropic 顶层 system（字符串 + 数据块）/ responses `instructions` / 无 system 原样不动 / 顶层 system 数据块降级为 user
+  —— 其中「内容块数组清洗」一开始就是 fail，说明是真覆盖缺口，修完才通过
 - 兜底句不再用「官方那句」：实测它会随时段抖动（同一句 21:00 被拒、22:20 通过），不适宜当兜底
 
 ### 4. 真上游验证（不是 stub）
