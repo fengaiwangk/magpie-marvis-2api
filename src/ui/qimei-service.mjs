@@ -708,6 +708,28 @@ let sessionDefaultsApplied = false
 
 /** 第一次跑时把 marvis 设成「固定优先第一个可用账号，满了才顺位」。
  *  只在该 provider 还没设过 maxSessions 时做一次，之后不再改用户的选择。 */
+/**
+ * 升级迁移决策（纯函数，便于测试）。
+ *
+ * 0.5.9 及更早：全新安装默认 `routing=rotate`（每请求换号）。
+ * 0.5.10 起：新装默认 `routing=order`（固定优先第一个可用账号）。
+ * 于是"从 0.5.9 升上来"的老用户会一直停在 rotate —— 这里补一次迁移，只做一次：
+ *
+ *   · 标记里已有 `migratedToOrder: true` → 不动（迁移过；之后用户手动改成什么都不再管）
+ *   · 当前仍是 rotate（正是老默认）      → 改成 order
+ *   · 当前已经是别的（order / smart / …）→ 不动，只把标记补上，避免以后反复检查
+ *
+ * @param {object|null} marker  marvis-defaults-applied.json 的内容
+ * @param {object|null} provider providers.json 里的 marvis 项
+ * @returns {{act: "skip"|"migrate"|"stamp"}}
+ */
+export function planUpgradeRouting(marker, provider) {
+  if (!provider) return { act: "skip" }
+  if (marker && marker.migratedToOrder === true) return { act: "skip" }
+  if (provider.routing === "rotate") return { act: "migrate" }
+  return { act: "stamp" }
+}
+
 function applySessionDefaults() {
   if (sessionDefaultsApplied || process.env.NODE_TEST_CONTEXT) return
   sessionDefaultsApplied = true
@@ -728,7 +750,38 @@ function applySessionDefaults() {
   }
   const nap = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* 不支持就跳过 */ } }
   try {
-    if (existsSync(marker)) return
+    if (existsSync(marker)) {
+      // 老装（0.5.9 及更早）：默认是 rotate，升级时补一次 order，只做一次。
+      const readMarker = () => {
+        try { return JSON.parse(readFileSync(marker, "utf8")) } catch { return {} }
+      }
+      const plan = planUpgradeRouting(readMarker(), readP())
+      if (plan.act === "skip") return
+      if (plan.act === "migrate") {
+        let ok = false
+        for (let i = 0; i < 5 && !ok; i += 1) {
+          ok = set(["provider", "set", "marvis", "routing=order"])
+          nap(1200)
+        }
+        const after = readP()
+        if (!after || after.routing !== "order") {
+          // 迁移没成功就别写标记，下次启动重试
+          try { console.error("[marvis] 升级迁移未完成（routing=" + (after && after.routing) + "），下次启动再试") } catch { /* 无 console */ }
+          return
+        }
+        try { console.log("[marvis] 升级：已把路由从 rotate 改为 order（只做这一次；之后在面板怎么改都按你的）") } catch { /* 无 console */ }
+      }
+      const p2 = readP()
+      try {
+        writeFileSync(marker, JSON.stringify({
+          at: new Date().toISOString(),
+          routing: (p2 && p2.routing) || null,
+          maxRPM: (p2 && p2.maxRPM) || null,
+          migratedToOrder: true,
+        }))
+      } catch { /* 标记写不进去：下次启动会重新判断一次，不致命 */ }
+      return
+    }
     if (!readP()) return
     // 默认：固定优先第一个可用账号（order），满了才顺位 + 每账号每分钟 15 次；
     // maxSessions 不动（0/未设 = 不限），同时请求数由 package.json 的 magpie.maxConcurrency = 1 提供
