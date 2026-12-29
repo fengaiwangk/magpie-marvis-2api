@@ -9,7 +9,7 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, KNOWN_WIRE_MODELS, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { riskCooldownLeft, noteRiskCooldown, clearRiskCooldown } from "../marvis/fingerprint.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
@@ -639,9 +639,12 @@ export function loaderHook(input, options = {}) {
         }
 
         /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
+        // ⚠ 只在**请求本身要流式**时才改写（2026-12-30）：非流式请求上游回的是
+        //   普通 application/json，把它标成 text/event-stream 会让严格客户端按 SSE 解析而报错。
+        const wantsStream = () => Boolean(requestJson && requestJson.stream === true)
         const normalizeStreaming = (res) => {
           const ct = res.headers.get("content-type") ?? ""
-          if (res.body && !/event-stream/i.test(ct)) {
+          if (res.body && wantsStream() && !/event-stream/i.test(ct)) {
             const headers = new Headers(res.headers)
             headers.set("content-type", "text/event-stream; charset=utf-8")
             return new Response(res.body, { status: res.status, headers })
@@ -660,28 +663,28 @@ export function loaderHook(input, options = {}) {
          * 只替换 `"model":"default"` 这一种字面量，其余一律原样通过。
          * 按行缓冲：SSE 是按行切帧的，跨 chunk 断开的行先攒着，避免替换到半个 JSON。
          */
-        const echoRequestedModel = (res, model) => {
+        const echoRequestedModel = (res, model, slot = "") => {
           if (!res.body || !model) return res
           const dec = new TextDecoder()
           const enc = new TextEncoder()
-          // ⚠ 0.2.73 起不再只换 "default"：上游回的**真实模型名**与对外显示名
-          //   可能是两种写法（连字符 v4-1-...-261017 vs 点号 v4.1-...-1017；
-          //   hy3 槽位回 hy4-flash）。只换已知的这几种字面量，别的一律原样通过 ——
-          //   这样面板不会把「同义写法」误判成「换了模型」，也不会掩盖真正的替换
-          //   （真被换成别家模型时那个名字不在名单里，仍会透出去）。
-          const wireRe = new RegExp(
-            '"model"\\s*:\\s*"(' + KNOWN_WIRE_MODELS.map((m) => m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ')"',
-            "g",
-          )
+          // ⚠ 2026-12-30 收窄：不再拿全量 KNOWN_WIRE_MODELS 无条件替换。
+          //   那样会把「上游真的换了模型」的信号一起抹掉（例：请求 hy4、上游回 hy4-flash，
+          //   面板就再也看不到 swapped）。只在该字面量等于「本槽位应返回的模型」、
+          //   请求名本身、占位符 default，或与请求/预期同家族时才改写。
+          const expected = slot ? (SERVED_BY_SLOT[slot] ?? slot) : ""
+          const shouldEcho = (found) =>
+            found === "default" ||
+            found === model ||
+            (expected !== "" && found === expected) ||
+            sameModelFamily(found, model) ||
+            (expected !== "" && sameModelFamily(found, expected))
           // 同家族尾缀（official/external/h20…）也回显成请求的展示名：
           // 上游按节点返回不同尾缀，宿主拿它一比就标「换成了别的模型」（issue #33）。
           const familyRe = /"model"\s*:\s*"([^"]+)"/g
           const patch = (text) =>
-            text
-              .replace(wireRe, `"model":${JSON.stringify(model)}`)
-              .replace(familyRe, (whole, found) =>
-                sameModelFamily(found, model) ? `"model":${JSON.stringify(model)}` : whole,
-              )
+            text.replace(familyRe, (whole, found) =>
+              shouldEcho(found) ? `"model":${JSON.stringify(model)}` : whole,
+            )
           let carry = ""
           const stream = new TransformStream({
             transform(chunk, ctrl) {
@@ -744,7 +747,7 @@ export function loaderHook(input, options = {}) {
               )
             } catch { /* 没有 console 就算了 */ }
           }
-          const out = echoRequestedModel(normalizeStreaming(res), shown || wire)
+          const out = echoRequestedModel(normalizeStreaming(res), shown || wire, wire || "")
           const sameFamily = Boolean(actualModel && wire) && sameModelFamily(actualModel, wire)
           const familyDisplay = sameFamily ? displayForFamily(actualModel) : null
           const shownActual = actualModel
@@ -1039,6 +1042,18 @@ export function loaderHook(input, options = {}) {
             "context_overflow",
             "Marvis 这一发拒收（max input token error，按后端节点浮动，非固定窗口）；"
               + "已交给宿主换下一个 provider。原始返回：" + text.slice(0, 200),
+          )
+        }
+        // 上游「瞬时不合法参数」：同一份报文换个账号/重发就 200。
+        // 2026-12-30 社区实测（Gyl1219 hub）：11 个账号对同一报文重放，11/11 全 200，
+        // 说明 3000101 不是报文错，是账号侧抖动。当硬错误透出，宿主会直接判死、不换号，
+        // 所以这里转成 503，让宿主换下一个账号重试。
+        if (/"code"\s*:\s*3000101\b/.test(text)) {
+          return errorResponse(
+            503,
+            "upstream_transient_invalid_parameter",
+            "Marvis 这一发回了 3000101 invalid parameter（实测属瞬时抖动，换账号重放即 200）；"
+              + "已交给宿主换下一个账号重试。原始返回：" + text.slice(0, 200),
           )
         }
         // 其余原样透出

@@ -74,13 +74,70 @@ async function readLimited(response) {
   return Buffer.concat(chunks, total)
 }
 
-function isPrivateIp(ip) {
+/**
+ * 把 IPv6 文本（含 `::` 缩写、末尾点分 IPv4、`%zone`）展开成 8 个 16 位整数；非法返回 null。
+ * 展开而不是字符串前缀匹配，是因为 `::ffff:127.0.0.1` 的十六进制写法是 `::ffff:7f00:1`，
+ * 老实现按字面量匹配，这类地址全被当成公网放过去了（2026-12-30 修）。
+ */
+function ipv6Groups(input) {
+  let s = String(input).toLowerCase().split("%")[0]
+  const lastColon = s.lastIndexOf(":")
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = s.slice(lastColon + 1).split(".").map(Number)
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null
+    s = `${s.slice(0, lastColon + 1)}${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`
+  }
+  const halves = s.split("::")
+  if (halves.length > 2) return null
+  const parse = (part) =>
+    part ? part.split(":").map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? parseInt(h, 16) : NaN)) : []
+  const left = parse(halves[0])
+  const right = halves.length === 2 ? parse(halves[1]) : []
+  if ([...left, ...right].some((n) => !Number.isInteger(n))) return null
+  let groups
+  if (halves.length === 2) {
+    const fill = 8 - left.length - right.length
+    if (fill < 0) return null
+    groups = [...left, ...Array(fill).fill(0), ...right]
+  } else {
+    groups = left
+  }
+  return groups.length === 8 ? groups : null
+}
+
+/** 取 IPv6 尾部 32 位当 IPv4 点分串（用于 IPv4-mapped / NAT64 这类内嵌 IPv4 的地址） */
+function tailV4(g) {
+  return `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`
+}
+
+export function isPrivateIp(ip) {
   if (ip.includes(":")) {
-    const lower = ip.toLowerCase()
-    if (lower === "::1" || lower === "::") return true
-    if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true
-    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-    if (mapped) return isPrivateIp(mapped[1])
+    const g = ipv6Groups(ip)
+    // 展不开的不敢放行（`:::`、多余冒号等畸形串一律当内网）
+    if (!g) return true
+    // IPv4-mapped（::ffff:a.b.c.d，含十六进制写法）与 IPv4-translated：按内嵌的 v4 判定，
+    // 否则 `::ffff:7f00:1` 就是一条直通 127.0.0.1 的 SSRF 通道
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
+      return isPrivateIp(tailV4(g))
+    }
+    // 64:ff9b::/96 与 64:ff9b:1::/48 —— NAT64，内嵌 IPv4 同样按 v4 判
+    if (g[0] === 0x0064 && g[1] === 0xff9b) return isPrivateIp(tailV4(g))
+    // ::/64 其余（未指定 / 回环 / IPv4-compatible 的残留形态）
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true
+    // 100::/64 丢弃前缀
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true
+    // 2001::/32 Teredo（内嵌 v4 是取反的，不拆，整段拒）与 2001:db8::/32 文档段
+    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8)) return true
+    // 2002::/16 6to4（内嵌 v4 在 16..48 位）
+    if (g[0] === 0x2002) return true
+    // 3fff::/20 文档
+    if ((g[0] & 0xfff0) === 0x3ff0) return true
+    // fc00::/7 唯一本地
+    if ((g[0] & 0xfe00) === 0xfc00) return true
+    // fe80::/10 链路本地、fec0::/10 站点本地
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true
+    // ff00::/8 组播
+    if ((g[0] & 0xff00) === 0xff00) return true
     return false
   }
   const parts = ip.split(".").map(Number)

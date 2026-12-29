@@ -706,7 +706,7 @@ async function handle(req, res) {
  */
 let sessionDefaultsApplied = false
 
-/** 第一次跑时把 marvis 设成「每账号同时 1 个会话 + 轮询选号」（一会话一号）。
+/** 第一次跑时把 marvis 设成「固定优先第一个可用账号，满了才顺位」。
  *  只在该 provider 还没设过 maxSessions 时做一次，之后不再改用户的选择。 */
 function applySessionDefaults() {
   if (sessionDefaultsApplied || process.env.NODE_TEST_CONTEXT) return
@@ -730,22 +730,22 @@ function applySessionDefaults() {
   try {
     if (existsSync(marker)) return
     if (!readP()) return
-    // 默认：轮询选号 + 每账号每分钟 15 次；maxSessions 不动（0/未设 = 不限），
-    // 同时请求数由 package.json 的 magpie.maxConcurrency = 1 提供
+    // 默认：固定优先第一个可用账号（order），满了才顺位 + 每账号每分钟 15 次；
+    // maxSessions 不动（0/未设 = 不限），同时请求数由 package.json 的 magpie.maxConcurrency = 1 提供
     for (let i = 0; i < 5; i++) {
       const p = readP()
       if (!p) break
-      const needRouting = p.routing !== "rotate"
+      const needRouting = p.routing !== "order"
       const needRpm = !p.maxRPM
       if (!needRouting && !needRpm) break
       // 两条 CLI 挨太近会被前一次的保存冲掉；偶尔失败（magpie 刚起来）就下一轮再试
-      if (needRouting) { set(["provider", "set", "marvis", "routing=rotate"]); nap(1200) }
+      if (needRouting) { set(["provider", "set", "marvis", "routing=order"]); nap(1200) }
       if (needRpm) { set(["provider", "rpm", "marvis", "15"]); nap(1200) }
     }
     const p = readP()
-    if (p && p.routing === "rotate" && p.maxRPM) {
-      writeFileSync(marker, JSON.stringify({ at: new Date().toISOString(), routing: "rotate", maxRPM: p.maxRPM }))
-      try { console.log("[marvis] 首次运行：已设置轮询选号 + 每账号每分钟 " + p.maxRPM + " 次（会话数不限制，可在面板自行调整）") } catch { /* 无 console */ }
+    if (p && p.routing === "order" && p.maxRPM) {
+      writeFileSync(marker, JSON.stringify({ at: new Date().toISOString(), routing: "order", maxRPM: p.maxRPM }))
+      try { console.log("[marvis] 首次运行：已设置固定优先第一个可用账号 + 每账号每分钟 " + p.maxRPM + " 次（会话数不限制，可在面板自行调整）") } catch { /* 无 console */ }
     } else {
       try { console.error("[marvis] 默认设置未完成（routing=" + (p && p.routing) + " maxRPM=" + (p && p.maxRPM) + "），下次启动再试") } catch { /* 无 console */ }
     }

@@ -160,7 +160,7 @@ Marvis 免费账号 **一个号每天 1000 万计费 token**（`total_tokens`）
 ## 装
 
 ```bash
-magpie plugin add magpie-marvis-2api                       # npm（若已发布）
+magpie plugin add magpie-marvis-2api                       # npm（推荐，一条命令）
 magpie plugin add github:try2223/magpie-marvis-2api        # 直接从 GitHub
 magpie plugin add ./magpie-marvis-2api-0.5.0             # 下载 Release 里的 zip 解开后指向这个目录
 ```

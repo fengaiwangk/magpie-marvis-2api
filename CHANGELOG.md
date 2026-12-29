@@ -1,3 +1,56 @@
+## 0.5.10 — 2026-12-30
+
+> 从 0.5.9 升级：已有安装的**默认值不会被改动**（首次运行标记已写过），只有全新安装才会拿到
+> `routing=order`。想手动切：面板 → 供应商 → marvis → 路由策略。
+
+### 1. 图片外链的 IPv6 判定重写（安全）
+
+`isPrivateIp()` 原实现只按字面量匹配 `::1` / `::` / `fe80:` / `fc` / `fd` / `::ffff:1.2.3.4`，
+于是这些地址此前**能直接打到本机**：
+
+```
+::ffff:7f00:1        → 127.0.0.1（十六进制写法的 IPv4-mapped）
+::ffff:a9fe:a9fe     → 169.254.169.254（云元数据）
+64:ff9b::7f00:1      → NAT64 到 127.0.0.1
+2002:7f00:1::        → 6to4 内嵌 127.0.0.1
+```
+
+现在把 IPv6 文本完整展开成 8 组 16 位整数再判：`::/64`、`::ffff:`、NAT64（`64:ff9b::/96`、
+`64:ff9b:1::/48`）、Teredo `2001::/32`、6to4 `2002::/16`、`100::/64`、文档段
+（`2001:db8::/32`、`3fff::/20`）、ULA `fc00::/7`、链路/站点本地、组播全部拦截；
+内嵌 IPv4 的形态（mapped / NAT64）会取尾部 32 位按 IPv4 规则再判一次，所以
+`::ffff:8.8.8.8` 这类指向公网的仍正常放行。畸形串（`:::`、多余冒号）一律当内网。
+新增 `tests/ssrf-guard.test.mjs` 覆盖拦截与放行两侧。
+
+### 2. 上游 `3000101` 改成可重试
+
+`{"code":3000101,"msg":"invalid parameter"}` 实测是**账号侧瞬时抖动**——社区对同一报文
+用 11 个账号重放，11/11 全 200。原实现把它当未知错误原样透出，宿主会直接判死、不换号。
+现在映射为 `503 upstream_transient_invalid_parameter`，宿主会换下一个账号重试。
+
+### 3. `model` 回显收窄（面板不再漏报换模型）
+
+原来用全量 `KNOWN_WIRE_MODELS` 无条件替换响应里的 `"model"`，副作用是**真的被换了模型也看不出来**
+（例：请求 `hy4`、上游回 `hy4-flash`，回显后仍是 `hy4`）。现在只在这四种情况改写：
+`default` 占位符、等于请求名、等于本槽位应返回的模型（`SERVED_BY_SLOT`）、与请求或预期同家族。
+其余一律原样透出，`x-marvis-actual-model` / `x-marvis-upstream-model` 响应头不变。
+
+### 4. 流式 content-type 只在请求确实要流式时改写
+
+`normalizeStreaming()` 现在会先看 `requestJson.stream === true`。非流式请求上游回
+`application/json` / `text/plain` 时不再被标成 `text/event-stream`，严格客户端不会解析报错。
+
+### 5. 首次运行默认路由改为 `order`
+
+全新安装默认 `routing=order`（固定优先第一个可用账号，满了才顺位），不再每轮换号；
+`maxRPM=15`、`maxConcurrency=1` 不变，`maxSessions` 仍不设置。
+理由见 README「为什么不是 maxSessions」。
+
+### 6. 发布方式
+
+- npm：`magpie plugin add magpie-marvis-2api`（0.5.9 起已上架）
+- 发布流水线改用 **OIDC Trusted Publishing**（不再依赖 `NPM_TOKEN`），包附 provenance 签名
+
 ## 0.5.9 — 2026-12-28
 
 ### 1. 首行「三级兜底」：不再靠撞 403
