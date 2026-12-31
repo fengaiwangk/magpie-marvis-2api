@@ -1,13 +1,14 @@
-// tool-pack.mjs —— 上游 2026-12-31 起「requests 里 tools 数量 ≥ 3」就 403 4100406（issue #45）。
-// 打包：保留 1 个常用工具走原生，其余全部塞进一个 invoke_mcp_tool 别名（名字 / 描述 / 参数定义
-// 都写在它的 description 里），tools 总数 = 2。响应侧再把别名的 tool_call 拆回原工具名 + 原参数。
-// 与工具内容 / 名字无关（实测 read/edit/glob 这些名字一样 403，只看条数）。
+// tool-pack.mjs —— 上游 2026-12-31 起「requests 里 tools 数量 ≥ 3」就 403 4100406（issue #45）；
+// 2027-01-01 起对部分受限账号进一步收紧：只要 tools 非空就 403（1 个普通工具也一样），
+// 实测这些账号唯一放行的是「只有一个工具且名字为 invoke_mcp_tool」。
+// 打包：把全部工具（含原原生位）都塞进唯一一个 invoke_mcp_tool 别名（名字 / 描述 / 参数定义
+// 都写在它的 description 里），tools 总数恒为 1。响应侧再把别名的 tool_call 拆回原工具名 + 原参数。
 
 /** 别名工具名（官方客户端在用的名字，中性） */
 export const PACKED_TOOL_NAME = "invoke_mcp_tool"
 
-/** 超过这个数量才打包（0/1/2 个工具上游原本就放行，不动） */
-export const PACK_THRESHOLD = 3
+/** 达到这个数量就打包（全量打包：tools 总数恒为 1，避开受限账号「tools 非空即 403」） */
+export const PACK_THRESHOLD = 1
 
 /** 挑「原生位」时优先认的常用核心工具名（小写比较；从上到下优先） */
 const CORE_HINTS = [
@@ -39,7 +40,7 @@ export function pickNativeTool(tools) {
 }
 
 /**
- * 打包：tools 长度 ≥ PACK_THRESHOLD 时，返回 [原生 1 个, 别名 1 个]（顺序：原生在前）。
+ * 打包：tools 长度 ≥ PACK_THRESHOLD 时，把全部工具打进唯一的 invoke_mcp_tool 别名（tools 总数 = 1）。
  * 长度不足或结构不认识 → 原样返回（packed=false）。
  *
  * @param {any[]} tools
@@ -49,15 +50,10 @@ export function packTools(tools) {
   if (!Array.isArray(tools) || tools.length < PACK_THRESHOLD) {
     return { tools, packed: false, nativeName: "", packedNames: [] }
   }
-  const nativeIdx = pickNativeTool(tools)
-  if (nativeIdx < 0) return { tools, packed: false, nativeName: "", packedNames: [] }
-  const native = tools[nativeIdx]
-  const nativeName = String(fnOf(native)?.name ?? "")
-  const rest = tools.filter((_, i) => i !== nativeIdx)
-
+  // 全量打包：所有工具（不再保留原生位）打进唯一一个 invoke_mcp_tool，响应侧由插件拆包还原。
   const sections = []
   const names = []
-  for (const t of rest) {
+  for (const t of tools) {
     const fn = fnOf(t)
     if (!fn) continue
     names.push(fn.name)
@@ -67,7 +63,7 @@ export function packTools(tools) {
     const desc = String(fn.description ?? "").trim()
     sections.push(`### ${fn.name}\n${desc}\nparameters: ${schema}`)
   }
-  if (!names.length) return { tools, packed: false, nativeName, packedNames: [] }
+  if (!names.length) return { tools, packed: false, nativeName: "", packedNames: [] }
 
   const description =
     "统一工具入口。可用的分工具如下——用 tool_name 选工具，arguments 按它下面的 parameters 填写：\n\n"
@@ -87,14 +83,14 @@ export function packTools(tools) {
       },
     },
   }
-  return { tools: [native, packedTool], packed: true, nativeName, packedNames: names }
+  return { tools: [packedTool], packed: true, nativeName: "", packedNames: names }
 }
 
 
 /**
  * 请求历史里的「已打包工具调用」重新打包（多轮对话用）。
  * 上一轮 assistant 的 tool_calls 里名字还是原始工具名（配合上轮的 tools 列表）；本轮 tools 已换成
- * [原生, invoke_mcp_tool]，历史里若还写原名，模型会对不上账（pawamamama 在 #45 里点到的）。
+ * [invoke_mcp_tool]，历史里若还写原名，模型会对不上账（pawamamama 在 #45 里点到的）。
  * 只改名字属于 packedNames 的那些；返回是否改过。
  */
 export function repackHistory(json, packedNames) {
