@@ -225,10 +225,10 @@ export const PLUGIN_OPTIONS = Object.freeze([
 
   Object.freeze({
     key: "tools_pack",
-    label: "Pack all tools into one invoke_mcp_tool",
+    label: "Pack and send the tool bundle",
     labels: {
-      zh: "全部工具打包发送",
-      "zh-TW": "全部工具打包傳送",
+      zh: "打包发送工具包",
+      "zh-TW": "打包傳送工具包",
     },
     default: true,
     placement: "top",
