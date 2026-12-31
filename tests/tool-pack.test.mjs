@@ -1,5 +1,5 @@
-// tests/tool-pack.test.mjs —— issue #45：上游 tools ≥3 → 403 4100406
-// 方案：保留 1 个常用工具走原生 + 其余打包进 1 个 invoke_mcp_tool 别名（tools 总数 = 2）；
+// tests/tool-pack.test.mjs —— issue #45：上游 tools ≥3 → 403 4100406；受限账号 tools 非空 → 403
+// 方案：全量打包——全部工具（含原原生位）打进唯一 1 个 invoke_mcp_tool 别名（tools 总数 = 1）；
 // 响应侧把别名的 tool_call 还原成原工具名 + 原参数（流式 / 非流式）。
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -27,20 +27,23 @@ test("pickNativeTool：按客户端顺序挑第一个核心工具；都不认识
   assert.equal(pickNativeTool([tool("foo"), tool("bar")]), 0)
 })
 
-test("packTools：3 个工具 → [1 原生 + 1 invoke_mcp_tool]，别名描述里有其余两个的名字和 schema", () => {
+test("packTools：全部工具 → 唯一 1 个 invoke_mcp_tool，别名描述里包含所有工具的名字和 schema", () => {
   const out = packTools([tool("Read"), tool("Bash"), tool("Edit")])
   assert.equal(out.packed, true)
-  assert.equal(out.tools.length, 2)
-  assert.equal(out.nativeName, "Read")
-  assert.equal(out.tools[0].function.name, "Read")
-  assert.equal(out.tools[1].function.name, PACKED_TOOL_NAME)
-  const d = out.tools[1].function.description
+  assert.equal(out.tools.length, 1)
+  assert.equal(out.nativeName, "")
+  assert.equal(out.tools[0].function.name, PACKED_TOOL_NAME)
+  const d = out.tools[0].function.description
+  assert.match(d, /### Read/)
   assert.match(d, /### Bash/)
   assert.match(d, /### Edit/)
-  assert.ok(!/### Read/.test(d), "原生那个不再进别名")
-  assert.deepEqual(out.tools[1].function.parameters.properties.tool_name.enum, ["Bash", "Edit"])
-  // 2 个及以下不打包
-  assert.equal(packTools([tool("Read"), tool("Bash")]).packed, false)
+  assert.deepEqual(out.tools[0].function.parameters.properties.tool_name.enum, ["Read", "Bash", "Edit"])
+  // 1 个和 2 个工具同样全量打包（受限账号对 tools 非空一律 403，只放行唯一 invoke_mcp_tool）
+  assert.equal(packTools([tool("Read")]).tools.length, 1)
+  assert.equal(packTools([tool("Read")]).tools[0].function.name, PACKED_TOOL_NAME)
+  assert.equal(packTools([tool("Read"), tool("Bash")]).tools.length, 1)
+  assert.equal(packTools([tool("Read"), tool("Bash")]).tools[0].function.name, PACKED_TOOL_NAME)
+  // 0 个工具不打包
   assert.equal(packTools([]).packed, false)
 })
 
@@ -113,7 +116,7 @@ function req3(stream) {
   }
 }
 
-test("端到端：发出去是 2 个工具（Read + invoke_mcp_tool），响应 200 并拆回 Bash", async () => {
+test("端到端：发出去只有 1 个 invoke_mcp_tool（全部工具打包），响应 200 并拆回 Bash", async () => {
   const s = stubFetch(() => new Response(JSON.stringify({
     id: "x", choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", tool_calls: [
       { id: "call_1", type: "function", function: { name: PACKED_TOOL_NAME, arguments: '{"tool_name":"Bash","arguments":{"x":"ls"}}' } },
@@ -125,9 +128,11 @@ test("端到端：发出去是 2 个工具（Read + invoke_mcp_tool），响应 
     const res = await d.fetch(r.url, r.init)
     assert.equal(res.status, 200)
     const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.tools.length, 2)
-    assert.equal(sent.tools[0].function.name, "Read")
-    assert.equal(sent.tools[1].function.name, PACKED_TOOL_NAME)
+    assert.equal(sent.tools.length, 1)
+    assert.equal(sent.tools[0].function.name, PACKED_TOOL_NAME)
+    assert.match(sent.tools[0].function.description, /### Read/)
+    assert.match(sent.tools[0].function.description, /### Bash/)
+    assert.match(sent.tools[0].function.description, /### Edit/)
     const body = await res.json()
     const tc = body.choices[0].message.tool_calls[0]
     assert.equal(tc.function.name, "Bash")
@@ -135,7 +140,7 @@ test("端到端：发出去是 2 个工具（Read + invoke_mcp_tool），响应 
   } finally { s.restore() }
 })
 
-test("端到端：<=2 个工具不动（不打包、不拆包）", async () => {
+test("端到端：2 个工具也全量打包成 1 个 invoke_mcp_tool；0 个工具原样不动", async () => {
   const s = stubFetch(() => new Response(JSON.stringify({
     id: "x", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
   }), { status: 200, headers: { "content-type": "application/json" } }))
@@ -147,9 +152,17 @@ test("端到端：<=2 个工具不动（不打包、不拆包）", async () => {
     r.init.body = JSON.stringify(body)
     await d.fetch(r.url, r.init)
     const sent = JSON.parse(s.calls[0].init.body)
-    assert.equal(sent.tools.length, 2)
-    assert.equal(sent.tools[0].function.name, "Read")
-    assert.equal(sent.tools[1].function.name, "Bash")
+    assert.equal(sent.tools.length, 1)
+    assert.equal(sent.tools[0].function.name, PACKED_TOOL_NAME)
+    assert.deepEqual(sent.tools[0].function.parameters.properties.tool_name.enum, ["Read", "Bash"])
+
+    const r0 = req3(false)
+    const b0 = JSON.parse(r0.init.body)
+    b0.tools = []
+    r0.init.body = JSON.stringify(b0)
+    await d.fetch(r0.url, r0.init)
+    const sent0 = JSON.parse(s.calls[1].init.body)
+    assert.equal(sent0.tools.length, 0)
   } finally { s.restore() }
 })
 
@@ -169,11 +182,12 @@ test("repackHistory：历史 tool_calls / tool_use / tool_choice 里被打包的
       ] },
     ],
   }
-  assert.equal(repackHistory(json, ["Bash", "Edit"]), true)
+  assert.equal(repackHistory(json, ["Bash", "Read", "Edit"]), true)
   const tc = json.messages[0].tool_calls
   assert.equal(tc[0].function.name, PACKED_TOOL_NAME)
   assert.deepEqual(JSON.parse(tc[0].function.arguments), { tool_name: "Bash", arguments: { path: "/tmp" } })
-  assert.equal(tc[1].function.name, "Read", "原生位那个不改")
+  assert.equal(tc[1].function.name, PACKED_TOOL_NAME, "全量打包下 Read 也进别名")
+  assert.deepEqual(JSON.parse(tc[1].function.arguments), { tool_name: "Read", arguments: { path: "/x" } })
   const block = json.messages[2].content[1]
   assert.equal(block.name, PACKED_TOOL_NAME)
   assert.deepEqual(block.input, { tool_name: "Edit", arguments: { path: "/y" } })

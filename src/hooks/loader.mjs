@@ -701,8 +701,8 @@ export function loaderHook(input, options = {}) {
                 json.tools = tools
                 changed = true
               }
-              // 0.5.14 上游 2026-12-31 起 tools 数量 ≥3 就 403 4100406（issue #45）。
-              // 保留 1 个常用工具走原生，其余打包进 invoke_mcp_tool 别名（总数 = 2）；响应对侧拆包。
+              // 0.5.14 上游 2026-12-31 起 tools 数量 ≥3 就 403 4100406（issue #45）；0.5.15 起对部分受限账号
+              // 只要 tools 非空就 403（唯一放行 invoke_mcp_tool），改为全量打包进唯一 invoke_mcp_tool（总数 = 1）；响应对侧拆包。
               if (firstLine.toolsPack !== false && Array.isArray(json.tools) && json.tools.length >= PACK_THRESHOLD) {
                 const packed = packTools(json.tools)
                 if (packed.packed) {
