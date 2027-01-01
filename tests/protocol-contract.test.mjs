@@ -37,10 +37,24 @@ test("validateToolHistory：正常的 tool 往返通过", () => {
   assert.equal(validateToolHistory(msgs).ok, true)
 })
 
-test("validateToolHistory：重复 call id / 未知结果 id / 缺结果 → 拒绝", () => {
-  assert.equal(validateToolHistory([{ role: "assistant", tool_calls: [{ id: "c1" }] }, { role: "tool", tool_call_id: "c1" }, { role: "assistant", tool_calls: [{ id: "c1" }] }, { role: "tool", tool_call_id: "c1" }]).ok, false)
+test("validateToolHistory：同一轮内重复 call id / 未知结果 id / 缺结果 → 拒绝", () => {
+  assert.equal(validateToolHistory([{ role: "assistant", tool_calls: [{ id: "c1" }, { id: "c1" }] }, { role: "tool", tool_call_id: "c1" }, { role: "tool", tool_call_id: "c1" }]).ok, false)
   assert.equal(validateToolHistory([{ role: "tool", tool_call_id: "nope" }]).ok, false)
   assert.equal(validateToolHistory([{ role: "assistant", tool_calls: [{ id: "c1" }] }]).ok, false, "缺 tool 结果")
+})
+
+// Magpie 网关把文本工具调用还原成 tool_calls 时用 call_text_N 每轮从 1 重新编号，
+// 多轮会话跨轮复用同一 id 是正常行为；0.5.19 的全局 seen 会把这种历史误判成重复 id。
+test("validateToolHistory：跨轮复用 call id（call_text_1）通过", () => {
+  const msgs = [
+    user,
+    { role: "assistant", content: null, tool_calls: [{ id: "call_text_1", type: "function", function: { name: "Bash", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_text_1", content: "ok" },
+    { role: "assistant", content: null, tool_calls: [{ id: "call_text_1", type: "function", function: { name: "Read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_text_1", content: "ok2" },
+    { role: "assistant", content: "done" },
+  ]
+  assert.equal(validateToolHistory(msgs).ok, true)
 })
 
 test("validateToolHistory：tool 调用没结束就出现后续消息 → 拒绝", () => {
