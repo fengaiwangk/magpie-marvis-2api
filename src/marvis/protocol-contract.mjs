@@ -71,7 +71,6 @@ export function validateRequest(json) {
  */
 export function validateToolHistory(messages) {
   if (!Array.isArray(messages)) return { ok: true }
-  const seen = new Set()
   const pending = new Set()
   for (const msg of messages) {
     if (!isObj(msg)) continue
@@ -86,6 +85,10 @@ export function validateToolHistory(messages) {
     }
     if (msg.role === "assistant" && msg.tool_calls !== undefined) {
       if (!Array.isArray(msg.tool_calls)) return { ok: false, code: "invalid_tool_history", message: "tool_calls 不是数组" }
+      // id 只要求在「同一条 assistant 消息（同一轮调用）」内唯一。
+      // Magpie 网关把文本工具调用还原成 tool_calls 时用 call_text_N 每轮从 1 重新编号，
+      // 跨轮复用同一 id 是正常多轮会话，不能用全局 Set 判重（会误报 400 invalid_tool_history）。
+      const seen = new Set()
       for (const call of msg.tool_calls) {
         const id = call && typeof call === "object" ? call.id : undefined
         if (typeof id !== "string" || !id) return { ok: false, code: "invalid_tool_history", message: "tool_call 缺少有效 id" }
